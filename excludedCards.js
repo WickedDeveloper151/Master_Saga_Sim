@@ -4426,4 +4426,7 @@
 
 ];
 
-module.exports = EXCLUDED_CARDS;
+// Export for Node (tests) only; `module` doesn't exist in the browser / GitHub Pages.
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = EXCLUDED_CARDS;
+}

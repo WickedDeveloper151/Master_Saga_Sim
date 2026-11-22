@@ -23,6 +23,14 @@ let indexedMasterPool = { UR: [], SR: [], R: [], N: [] };
 // Used when pulling cards from a featured/secret card pool.
 let activePackPool = { UR: [], SR: [], R: [], N: [] };
 
+// Precomputed per-pack card pools (key: pack_id -> { UR, SR, R, N }).
+// Built once at startup so switching packs is a constant-time lookup.
+let secretPackPools = {};
+
+// Set of Secret Pack keys unlocked during this session. Updated incrementally
+// with each pull instead of rescanning the whole pull history.
+let unlockedPacks = new Set();
+
 // Tracks the ID string of the currently selected/active pack. Defaults to "master".
 let selectedPackId = "master"; 
 
@@ -91,22 +99,78 @@ const DOM = {
 };
 
 /**
- * Utility to check if a card's name or ID exists in a target array.
- * Supports comparison with both string names (case-insensitive) and numeric IDs.
- * 
- * @param {Object} card - Card object to evaluate.
+ * Converts a list of card names (strings, case-insensitive) and IDs (numbers)
+ * into a pair of Sets so membership checks are O(1) instead of scanning the list.
+ *
  * @param {Array<string|number>} list - List of card names or IDs.
- * @returns {boolean} True if card is found in list, false otherwise.
+ * @returns {{names: Set<string>, ids: Set<number>}}
  */
-function isCardInList(card, list) {
-    if (!list || !Array.isArray(list)) return false;
-    return list.some(item => {
-        if (typeof item === "string") {
-            return card.name.toLowerCase() === item.toLowerCase();
-        } else if (typeof item === "number") {
-            return card.id === item;
-        }
-        return false;
+function buildCardLookup(list) {
+    const lookup = { names: new Set(), ids: new Set() };
+    if (!Array.isArray(list)) return lookup;
+    list.forEach(item => {
+        if (typeof item === "string") lookup.names.add(item.toLowerCase());
+        else if (typeof item === "number") lookup.ids.add(item);
+    });
+    return lookup;
+}
+
+/**
+ * Checks whether a card matches a lookup built by buildCardLookup().
+ *
+ * @param {Object} card - Card object to evaluate.
+ * @param {{names: Set<string>, ids: Set<number>}} lookup
+ * @param {string} [lowerName] - Optional pre-lowercased card name.
+ * @returns {boolean}
+ */
+function isCardInLookup(card, lookup, lowerName) {
+    if (lookup.ids.has(card.id)) return true;
+    if (lookup.names.size === 0) return false;
+    return lookup.names.has(lowerName || card.name.toLowerCase());
+}
+
+/**
+ * One-time pass that works out which Secret Packs every card belongs to.
+ * Stores the result on each card as `card.packs` (array of pack keys) and
+ * builds `secretPackPools` split by rarity.
+ *
+ * A card belongs to a pack when it is not in the pack's `exclude_cards` and
+ * either its archetype matches, its name contains an archetype keyword,
+ * or it is explicitly listed in the pack's `cards`.
+ */
+function precomputeSecretPacks() {
+    const matchers = Object.keys(SECRET_PACKS).map(key => {
+        const config = SECRET_PACKS[key];
+        secretPackPools[key] = { UR: [], SR: [], R: [], N: [] };
+        return {
+            key,
+            archetypes: (config.archetypes || []).map(a => a.toLowerCase()),
+            include: buildCardLookup(config.cards),
+            exclude: buildCardLookup(config.exclude_cards)
+        };
+    });
+
+    allMasterDuelCards.forEach(card => {
+        const lowerName = card.name.toLowerCase();
+        const lowerArch = card.archetype ? card.archetype.toLowerCase() : null;
+        const rarity = card.md_rarity.toUpperCase();
+        card.packs = [];
+
+        matchers.forEach(m => {
+            if (isCardInLookup(card, m.exclude, lowerName)) return;
+
+            const matches =
+                (lowerArch !== null && m.archetypes.includes(lowerArch)) ||
+                m.archetypes.some(arch => lowerName.includes(arch)) ||
+                isCardInLookup(card, m.include, lowerName);
+
+            if (matches) {
+                card.packs.push(m.key);
+                if (secretPackPools[m.key][rarity]) {
+                    secretPackPools[m.key][rarity].push(card);
+                }
+            }
+        });
     });
 }
 
@@ -160,8 +224,12 @@ async function initializeApp() {
         
         // Apply card exclusion logic if EXCLUDED_CARDS is specified
         if (typeof EXCLUDED_CARDS !== "undefined" && Array.isArray(EXCLUDED_CARDS)) {
-            allMasterDuelCards = allMasterDuelCards.filter(card => !isCardInList(card, EXCLUDED_CARDS));
+            const excludedLookup = buildCardLookup(EXCLUDED_CARDS);
+            allMasterDuelCards = allMasterDuelCards.filter(card => !isCardInLookup(card, excludedLookup));
         }
+
+        // Work out Secret Pack membership for every card once, up front.
+        precomputeSecretPacks();
         
         // Categorize master cards array into sub-arrays mapped by rarity UR, SR, R, N.
         // This structure allows fast uniform random index draws based on rolls.
@@ -313,33 +381,8 @@ function handlePackChange() {
         DOM.featuredArchetypesList.innerHTML = config.description
             .map(arch => `<span class="tag">${arch}</span>`).join("");
             
-        // Reset and populate active pool with card objects that correspond to featured archetypes
-        activePackPool = { UR: [], SR: [], R: [], N: [] };
-        
-        allMasterDuelCards.forEach(card => {
-            // Skip cards explicitly excluded from this secret pack
-            if (config.exclude_cards && isCardInList(card, config.exclude_cards)) {
-                return;
-            }
-
-            const hasArchMatch = card.archetype && config.archetypes.some(arch => 
-                card.archetype.toLowerCase() === arch.toLowerCase()
-            );
-            const hasNameMatch = config.archetypes.some(arch => 
-                card.name.toLowerCase().includes(arch.toLowerCase())
-            );
-            
-            // Check if card matches explicitly configured card IDs/names
-            const isExplicitMatch = isCardInList(card, config.cards);
-            
-            // Categorize into the active pack pool split by rarity
-            if (hasArchMatch || hasNameMatch || isExplicitMatch) {
-                const r = card.md_rarity.toUpperCase();
-                if (activePackPool[r]) {
-                    activePackPool[r].push(card);
-                }
-            }
-        });
+        // Use the pool precomputed at startup (see precomputeSecretPacks)
+        activePackPool = secretPackPools[packVal] || { UR: [], SR: [], R: [], N: [] };
     }
     
     updatePityIndicator();
@@ -560,6 +603,7 @@ function handlePull(packCount) {
  * Counts and registers individual rarity counts into global statistics.
  */
 function accumulateStats(cardsList) {
+    registerUnlocks(cardsList);
     cardsList.forEach(card => {
         const r = card.md_rarity.toUpperCase();
         if (r === "UR") sessionStats.urCount++;
@@ -726,26 +770,19 @@ function handleRevealAll() {
  * or explicitly designated card IDs.
  */
 function isSecretPackUnlocked(packKey) {
-    const config = SECRET_PACKS[packKey];
-    if (!config) return false;
-    return sessionPulledCards.some(card => {
-        const isHighRarity = card.md_rarity === "UR" || card.md_rarity === "SR";
-        if (!isHighRarity) return false;
-        
-        // If the card is explicitly excluded from this secret pack, it does not count as featured and cannot unlock it.
-        if (config.exclude_cards && isCardInList(card, config.exclude_cards)) {
-            return false;
+    return unlockedPacks.has(packKey);
+}
+
+/**
+ * Adds any Secret Packs unlocked by newly pulled cards to `unlockedPacks`.
+ * Only SR/UR cards unlock packs; membership comes from the precomputed `card.packs`.
+ */
+function registerUnlocks(cardsList) {
+    cardsList.forEach(card => {
+        const r = card.md_rarity.toUpperCase();
+        if ((r === "UR" || r === "SR") && card.packs) {
+            card.packs.forEach(key => unlockedPacks.add(key));
         }
-        
-        const hasArchMatch = card.archetype && config.archetypes.some(arch => 
-            card.archetype.toLowerCase() === arch.toLowerCase()
-        );
-        const hasNameMatch = config.archetypes.some(arch => 
-            card.name.toLowerCase().includes(arch.toLowerCase())
-        );
-        const isExplicitMatch = isCardInList(card, config.cards);
-        
-        return hasArchMatch || hasNameMatch || isExplicitMatch;
     });
 }
 
@@ -957,7 +994,8 @@ function handleResetSession() {
     sessionPulledCards = [];
     currentPackPulls = [];
     pityTimerActive = {};
-    
+    unlockedPacks = new Set();
+
     // Re-lock export utilities
     DOM.exportYdkBtn.setAttribute("disabled", "true");
     DOM.exportTxtBtn.setAttribute("disabled", "true");
